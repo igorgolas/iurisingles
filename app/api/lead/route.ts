@@ -37,6 +37,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   delete fields.company_website;
 
   // 1) Persist + rate-limit (best-effort: never block the user on a DB error).
+  let leadId: number | null = null;
   try {
     await ensureSchema();
     const sql = getSql();
@@ -52,7 +53,7 @@ export async function POST(req: Request): Promise<NextResponse> {
       }
     }
 
-    await sql`INSERT INTO leads (variant, name, company, email, payload, files, ip, user_agent)
+    const inserted = (await sql`INSERT INTO leads (variant, name, company, email, payload, files, ip, user_agent)
       VALUES (
         ${str(fields.variant)},
         ${str(fields.name)},
@@ -62,10 +63,15 @@ export async function POST(req: Request): Promise<NextResponse> {
         ${JSON.stringify(files)}::jsonb,
         ${ip},
         ${userAgent}
-      )`;
+      )
+      RETURNING id`) as Array<{ id: number }>;
+    leadId = inserted[0]?.id ?? null;
   } catch (error) {
     console.error("[lead] database error:", error);
   }
+
+  // 1b) Send the enquiry to the internal CRM (best-effort, never blocks the user).
+  await sendToCrm({ ...fields, lead_id: leadId, files, admin_url: `${new URL(req.url).origin}/admin`, received_at: new Date().toISOString() });
 
   // 2) Notify by email (best-effort).
   const apiKey = process.env.RESEND_API_KEY;
@@ -105,4 +111,22 @@ export async function POST(req: Request): Promise<NextResponse> {
   }
 
   return NextResponse.json({ ok: true });
+}
+
+/** Forwards the enquiry to the IJ Creditor CRM (CRM_WEBHOOK_URL + CRM_WEBHOOK_SECRET). */
+async function sendToCrm(lead: Record<string, unknown>) {
+  const url = process.env.CRM_WEBHOOK_URL;
+  const secret = process.env.CRM_WEBHOOK_SECRET;
+  if (!url || !secret) return;
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${secret}`, "Content-Type": "application/json" },
+      body: JSON.stringify(lead),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) console.error("[lead] CRM responded", res.status);
+  } catch (error) {
+    console.error("[lead] CRM error:", error);
+  }
 }
