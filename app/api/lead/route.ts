@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { get } from "@vercel/blob";
+import { notifyLead } from "@/lib/notify";
 import { ensureSchema, getSql } from "@/lib/db";
 import type { UploadedFile } from "@/lib/uploads";
 
@@ -76,42 +76,7 @@ export async function POST(req: Request): Promise<NextResponse> {
   await sendToCrm({ ...fields, lead_id: leadId, files, admin_url: `${new URL(req.url).origin}/admin`, received_at: new Date().toISOString() });
 
   // 2) Notify by email (best-effort).
-  const apiKey = process.env.RESEND_API_KEY;
-  const to = process.env.CONTACT_TO_EMAIL;
-  const from = process.env.CONTACT_FROM_EMAIL;
-  if (apiKey && to && from) {
-    const origin = new URL(req.url).origin;
-    const lines = Object.entries(fields)
-      .filter(([, v]) => str(v) !== null)
-      .map(([k, v]) => `${k}: ${String(v)}`);
-    if (files.length > 0) {
-      lines.push("", `Documents attached (${files.length}):`);
-      for (const f of files) {
-        lines.push(`- ${f.name} (${Math.round(f.size / 1024)} KB)`);
-      }
-      lines.push("", "The documents are attached to this email (confidential). They can also be opened from the admin panel.");
-    }
-    lines.push("", "—", `Sender IP: ${ip ?? "unknown"}`, `Browser: ${userAgent ?? "unknown"}`);
-    lines.push("", `Admin panel: ${origin}/admin`);
-    try {
-      await fetch("https://api.resend.com/emails", {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${apiKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          from,
-          to,
-          subject: `New website enquiry (${str(fields.variant) ?? "contact"})`,
-          text: lines.join("\n"),
-          attachments: await emailAttachments(files),
-        }),
-      });
-    } catch (error) {
-      console.error("[lead] email error:", error);
-    }
-  }
+  await notifyLead(fields, files, { ip, userAgent, origin: new URL(req.url).origin });
 
   return NextResponse.json({ ok: true });
 }
@@ -132,23 +97,4 @@ async function sendToCrm(lead: Record<string, unknown>) {
   } catch (error) {
     console.error("[lead] CRM error:", error);
   }
-}
-
-/** Reads the uploaded documents from the private Blob store to attach them to the notification email (max ~30 MB in total). */
-async function emailAttachments(files: UploadedFile[]): Promise<Array<{ filename: string; content: string }> | undefined> {
-  const out: Array<{ filename: string; content: string }> = [];
-  let total = 0;
-  for (const f of files) {
-    if (!f.pathname || total + (f.size || 0) > 30 * 1024 * 1024) continue;
-    try {
-      const r = await get(f.pathname, { access: "private" });
-      if (!r || r.statusCode !== 200) continue;
-      const buf = Buffer.from(await new Response(r.stream).arrayBuffer());
-      total += buf.length;
-      out.push({ filename: f.name || "document", content: buf.toString("base64") });
-    } catch (error) {
-      console.error("[lead] attachment error:", f.pathname, error);
-    }
-  }
-  return out.length ? out : undefined;
 }
