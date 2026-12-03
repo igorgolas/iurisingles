@@ -1,9 +1,11 @@
 import { NextResponse } from "next/server";
+import { get } from "@vercel/blob";
 import { ensureSchema, getSql } from "@/lib/db";
 import type { UploadedFile } from "@/lib/uploads";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 const RATE_LIMIT_PER_HOUR = 5;
 
@@ -87,7 +89,7 @@ export async function POST(req: Request): Promise<NextResponse> {
       for (const f of files) {
         lines.push(`- ${f.name} (${Math.round(f.size / 1024)} KB)`);
       }
-      lines.push("", "The documents are confidential and can be opened from the admin panel.");
+      lines.push("", "The documents are attached to this email (confidential). They can also be opened from the admin panel.");
     }
     lines.push("", "—", `Sender IP: ${ip ?? "unknown"}`, `Browser: ${userAgent ?? "unknown"}`);
     lines.push("", `Admin panel: ${origin}/admin`);
@@ -103,6 +105,7 @@ export async function POST(req: Request): Promise<NextResponse> {
           to,
           subject: `New website enquiry (${str(fields.variant) ?? "contact"})`,
           text: lines.join("\n"),
+          attachments: await emailAttachments(files),
         }),
       });
     } catch (error) {
@@ -129,4 +132,23 @@ async function sendToCrm(lead: Record<string, unknown>) {
   } catch (error) {
     console.error("[lead] CRM error:", error);
   }
+}
+
+/** Reads the uploaded documents from the private Blob store to attach them to the notification email (max ~30 MB in total). */
+async function emailAttachments(files: UploadedFile[]): Promise<Array<{ filename: string; content: string }> | undefined> {
+  const out: Array<{ filename: string; content: string }> = [];
+  let total = 0;
+  for (const f of files) {
+    if (!f.pathname || total + (f.size || 0) > 30 * 1024 * 1024) continue;
+    try {
+      const r = await get(f.pathname, { access: "private" });
+      if (!r || r.statusCode !== 200) continue;
+      const buf = Buffer.from(await new Response(r.stream).arrayBuffer());
+      total += buf.length;
+      out.push({ filename: f.name || "document", content: buf.toString("base64") });
+    } catch (error) {
+      console.error("[lead] attachment error:", f.pathname, error);
+    }
+  }
+  return out.length ? out : undefined;
 }
